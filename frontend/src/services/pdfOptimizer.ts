@@ -1,7 +1,11 @@
 import { PDFArray, PDFBool, PDFDict, PDFDocument, PDFName, PDFNumber, PDFRawStream } from "pdf-lib";
+import * as pdfjsLib from "pdfjs-dist";
+import pdfjsWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 import pako from "pako";
 import type { ProcessRequestOptions, ProcessResult } from "../types";
 import { formatBytes, parseTargetBytes } from "./sizeParser";
+
+pdfjsLib.GlobalWorkerOptions.workerSrc = pdfjsWorkerUrl;
 
 function extractTextFromPdfBytes(buffer: Uint8Array, pageCount: number): string {
   const latin1 = new TextDecoder("latin1");
@@ -446,6 +450,119 @@ async function savePdfOptimized(pdfDoc: PDFDocument): Promise<Uint8Array> {
   }
 }
 
+async function renderPagesAtDpi(
+  pdfProxy: pdfjsLib.PDFDocumentProxy,
+  dpi: number
+): Promise<Array<{ canvas: HTMLCanvasElement; ptWidth: number; ptHeight: number }>> {
+  const scale = dpi / 72;
+  const rendered: Array<{ canvas: HTMLCanvasElement; ptWidth: number; ptHeight: number }> = [];
+
+  for (let i = 1; i <= pdfProxy.numPages; i++) {
+    const page = await pdfProxy.getPage(i);
+    const baseViewport = page.getViewport({ scale: 1 });
+    const viewport = page.getViewport({ scale });
+
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(viewport.width));
+    canvas.height = Math.max(1, Math.round(viewport.height));
+    const ctx = canvas.getContext("2d");
+    if (!ctx) continue;
+
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    await page.render({ canvasContext: ctx, canvas, viewport }).promise;
+    rendered.push({
+      canvas,
+      ptWidth: baseViewport.width,
+      ptHeight: baseViewport.height,
+    });
+  }
+
+  return rendered;
+}
+
+async function buildPdfFromCanvases(
+  pages: Array<{ canvas: HTMLCanvasElement; ptWidth: number; ptHeight: number }>,
+  jpegQuality: number
+): Promise<Uint8Array> {
+  const outDoc = await PDFDocument.create();
+  for (const p of pages) {
+    const blob = await new Promise<Blob | null>((resolve) => {
+      p.canvas.toBlob(resolve, "image/jpeg", jpegQuality);
+    });
+    if (!blob) continue;
+    const jpgBytes = new Uint8Array(await blob.arrayBuffer());
+    const jpgImg = await outDoc.embedJpg(jpgBytes);
+    const pdfPage = outDoc.addPage([p.ptWidth, p.ptHeight]);
+    pdfPage.drawImage(jpgImg, {
+      x: 0,
+      y: 0,
+      width: p.ptWidth,
+      height: p.ptHeight,
+    });
+  }
+  return await savePdfOptimized(outDoc);
+}
+
+async function resamplePdfPagesToTarget(
+  arrayBuffer: ArrayBuffer,
+  targetBytes: number,
+  targetMode: string,
+  currentBestBytes: Uint8Array | null
+): Promise<{ bytes: Uint8Array | null; pagesCount: number }> {
+  let loadingTask: pdfjsLib.PDFDocumentLoadingTask | null = null;
+  try {
+    loadingTask = pdfjsLib.getDocument({ data: arrayBuffer.slice(0) });
+    const pdfProxy = await loadingTask.promise;
+    const pagesCount = pdfProxy.numPages;
+
+    let bestBytes = currentBestBytes;
+    let bestSize = currentBestBytes ? currentBestBytes.byteLength : Infinity;
+    let bestDiff = bestBytes ? Math.abs(bestSize - targetBytes) : Infinity;
+
+    const dpis = [120, 96, 75, 60, 48];
+    const qualities = [0.70, 0.55, 0.40, 0.25, 0.12];
+
+    for (const dpi of dpis) {
+      const renderedPages = await renderPagesAtDpi(pdfProxy, dpi);
+      if (renderedPages.length === 0) continue;
+
+      for (const q of qualities) {
+        const candidateBytes = await buildPdfFromCanvases(renderedPages, q);
+        const curSize = candidateBytes.byteLength;
+        const diff = Math.abs(curSize - targetBytes);
+
+        if (diff < bestDiff || (targetMode === "maximum" && curSize <= targetBytes && bestSize > targetBytes)) {
+          bestDiff = diff;
+          bestSize = curSize;
+          bestBytes = candidateBytes;
+        }
+
+        if (targetMode === "maximum" && curSize <= targetBytes) {
+          return { bytes: candidateBytes, pagesCount };
+        } else if (targetMode === "range" && curSize >= targetBytes * 0.95 && curSize <= targetBytes * 1.05) {
+          return { bytes: candidateBytes, pagesCount };
+        } else if (targetMode === "exact" && diff / targetBytes <= 0.03) {
+          return { bytes: candidateBytes, pagesCount };
+        }
+      }
+    }
+
+    return { bytes: bestBytes, pagesCount };
+  } catch {
+    return { bytes: currentBestBytes, pagesCount: 0 };
+  } finally {
+    if (loadingTask) {
+      try {
+        await loadingTask.destroy();
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
 export async function processPdfInBrowser(
   file: File,
   options: ProcessRequestOptions
@@ -625,6 +742,14 @@ export async function processPdfInBrowser(
       }
     }
 
+    if (!bestBytes || bestBytes.byteLength > targetBytes) {
+      const resampled = await resamplePdfPagesToTarget(arrayBuffer, targetBytes, targetMode, bestBytes);
+      if (resampled.bytes && (!bestBytes || resampled.bytes.byteLength < bestBytes.byteLength || Math.abs(resampled.bytes.byteLength - targetBytes) < Math.abs(bestBytes.byteLength - targetBytes))) {
+        bestBytes = resampled.bytes;
+        bestImgCount = resampled.pagesCount;
+      }
+    }
+
     if (bestBytes && bestBytes.byteLength < originalSize) {
       finalUint8Array = bestBytes;
       imagesOptimized = bestImgCount;
@@ -650,6 +775,11 @@ export async function processPdfInBrowser(
       reason = targetReached
         ? `PDF compressed to target range (${formatBytes(finalUint8Array.byteLength)})`
         : `PDF compressed to optimal structure (${formatBytes(finalUint8Array.byteLength)})`;
+    } else if (targetMode === "exact") {
+      targetReached = Math.abs(finalUint8Array.byteLength - targetBytes) / targetBytes <= 0.03;
+      reason = targetReached
+        ? `PDF compressed to exact target (${formatBytes(finalUint8Array.byteLength)})`
+        : `Closest achievable PDF size is ${formatBytes(finalUint8Array.byteLength)}`;
     }
   } else {
     // Normal compression without target size or target size >= original
