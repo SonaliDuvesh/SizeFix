@@ -1,4 +1,4 @@
-import { PDFDocument, PDFName, PDFNumber, PDFRawStream } from "pdf-lib";
+import { PDFArray, PDFBool, PDFDict, PDFDocument, PDFName, PDFNumber, PDFRawStream } from "pdf-lib";
 import pako from "pako";
 import type { ProcessRequestOptions, ProcessResult } from "../types";
 import { formatBytes, parseTargetBytes } from "./sizeParser";
@@ -210,7 +210,8 @@ async function decodeImageToCanvas(
 
   if (width > 0 && height > 0) {
     const isGray = colorSpace === "/DeviceGray";
-    const bytesPerPixel = isGray ? 1 : 3;
+    const isCmyk = colorSpace === "/DeviceCMYK";
+    const bytesPerPixel = isGray ? 1 : isCmyk ? 4 : 3;
 
     let uncompressed = pixelData;
     if (pixelData.length === (1 + width * bytesPerPixel) * height) {
@@ -234,6 +235,17 @@ async function decodeImageToCanvas(
           imgData.data[dstIdx++] = v;
           imgData.data[dstIdx++] = v;
           imgData.data[dstIdx++] = v;
+          imgData.data[dstIdx++] = 255;
+        }
+      } else if (isCmyk) {
+        for (let i = 0; i < width * height; i++) {
+          const c = uncompressed[srcIdx++] / 255;
+          const m = uncompressed[srcIdx++] / 255;
+          const y = uncompressed[srcIdx++] / 255;
+          const k = uncompressed[srcIdx++] / 255;
+          imgData.data[dstIdx++] = Math.round(255 * (1 - c) * (1 - k));
+          imgData.data[dstIdx++] = Math.round(255 * (1 - m) * (1 - k));
+          imgData.data[dstIdx++] = Math.round(255 * (1 - y) * (1 - k));
           imgData.data[dstIdx++] = 255;
         }
       } else {
@@ -295,6 +307,51 @@ async function compressCanvasToJpeg(
   };
 }
 
+function resolveFilterName(pdfDoc: PDFDocument, dict: PDFDict): string {
+  const rawFilter = pdfDoc.context.lookup(dict.get(PDFName.of("Filter")));
+  if (!rawFilter) return "";
+  if (rawFilter instanceof PDFArray) {
+    const items: string[] = [];
+    for (let i = 0; i < rawFilter.size(); i++) {
+      const item = pdfDoc.context.lookup(rawFilter.get(i));
+      if (item) items.push(item.toString());
+    }
+    if (items.length === 1) return items[0];
+    if (items.includes("/DCTDecode")) return "/DCTDecode";
+    return items[0] || "";
+  }
+  return rawFilter.toString();
+}
+
+function resolveColorSpace(pdfDoc: PDFDocument, dict: PDFDict): string {
+  const rawCs = pdfDoc.context.lookup(dict.get(PDFName.of("ColorSpace")));
+  if (!rawCs) return "/DeviceRGB";
+  if (rawCs instanceof PDFArray && rawCs.size() > 0) {
+    const csType = pdfDoc.context.lookup(rawCs.get(0))?.toString() || "";
+    if (csType === "/CalGray") return "/DeviceGray";
+    if (csType === "/CalRGB") return "/DeviceRGB";
+    if (csType === "/ICCBased" && rawCs.size() > 1) {
+      const profile = pdfDoc.context.lookup(rawCs.get(1));
+      if (profile instanceof PDFRawStream && profile.dict) {
+        const nObj = pdfDoc.context.lookup(profile.dict.get(PDFName.of("N")));
+        const n = nObj instanceof PDFNumber ? nObj.asNumber() : Number(nObj?.toString() || 3);
+        if (n === 1) return "/DeviceGray";
+        if (n === 4) return "/DeviceCMYK";
+        return "/DeviceRGB";
+      }
+    }
+    return csType;
+  }
+  return rawCs.toString();
+}
+
+function resolveNumber(pdfDoc: PDFDocument, dict: PDFDict, key: string, fallback: number = 0): number {
+  const obj = pdfDoc.context.lookup(dict.get(PDFName.of(key)));
+  if (obj instanceof PDFNumber) return obj.asNumber();
+  const n = Number(obj?.toString());
+  return Number.isFinite(n) ? n : fallback;
+}
+
 async function compressEmbeddedPdfImages(
   pdfDoc: PDFDocument,
   quality: number,
@@ -305,13 +362,23 @@ async function compressEmbeddedPdfImages(
 
   for (const [ref, obj] of pdfDoc.context.enumerateIndirectObjects()) {
     if (obj instanceof PDFRawStream && obj.dict) {
-      const subtype = obj.dict.get(PDFName.of("Subtype"))?.toString();
+      const subtype = pdfDoc.context.lookup(obj.dict.get(PDFName.of("Subtype")))?.toString();
       if (subtype === "/Image") {
         try {
-          const filter = obj.dict.get(PDFName.of("Filter"))?.toString() || "";
-          const colorSpace = obj.dict.get(PDFName.of("ColorSpace"))?.toString() || "/DeviceRGB";
-          const origW = Number(obj.dict.get(PDFName.of("Width"))?.toString() || 0);
-          const origH = Number(obj.dict.get(PDFName.of("Height"))?.toString() || 0);
+          const isImageMask = pdfDoc.context.lookup(obj.dict.get(PDFName.of("ImageMask")));
+          if (isImageMask instanceof PDFBool && isImageMask.asBoolean()) continue;
+
+          const bpc = resolveNumber(pdfDoc, obj.dict, "BitsPerComponent", 8);
+          const filter = resolveFilterName(pdfDoc, obj.dict);
+          const colorSpace = resolveColorSpace(pdfDoc, obj.dict);
+
+          // Skip non-8-bit raw streams or indexed/unsupported colorspaces for raw pixel decoding
+          if (filter !== "/DCTDecode" && (bpc !== 8 || colorSpace === "/Indexed" || colorSpace === "/Pattern")) {
+            continue;
+          }
+
+          const origW = resolveNumber(pdfDoc, obj.dict, "Width", 0);
+          const origH = resolveNumber(pdfDoc, obj.dict, "Height", 0);
           const rawBytes = obj.asUint8Array();
 
           if (!rawBytes || rawBytes.length === 0) continue;
@@ -337,6 +404,7 @@ async function compressEmbeddedPdfImages(
             newDict.set(PDFName.of("Filter"), PDFName.of("DCTDecode"));
             newDict.set(PDFName.of("Length"), PDFNumber.of(compressed.bytes.byteLength));
             newDict.delete(PDFName.of("DecodeParms"));
+            newDict.delete(PDFName.of("Decode"));
             newDict.delete(PDFName.of("Mask"));
 
             const newStream = PDFRawStream.of(newDict, compressed.bytes);
@@ -345,6 +413,22 @@ async function compressEmbeddedPdfImages(
           }
         } catch {
           // If a particular image cannot be re-encoded, preserve it intact
+          continue;
+        }
+      } else if (!obj.dict.get(PDFName.of("Filter"))) {
+        // Deflate uncompressed content/font streams to reduce structural bloat
+        try {
+          const rawBytes = obj.asUint8Array();
+          if (rawBytes && rawBytes.length > 64) {
+            const deflated = pako.deflate(rawBytes);
+            if (deflated.byteLength < rawBytes.byteLength) {
+              const newDict = obj.dict.clone();
+              newDict.set(PDFName.of("Filter"), PDFName.of("FlateDecode"));
+              newDict.set(PDFName.of("Length"), PDFNumber.of(deflated.byteLength));
+              pdfDoc.context.assign(ref, PDFRawStream.of(newDict, deflated));
+            }
+          }
+        } catch {
           continue;
         }
       }
@@ -480,20 +564,27 @@ export async function processPdfInBrowser(
         doc.setKeywords([]);
         doc.setProducer("SizeFix Engine");
         doc.setCreator("SizeFix Engine");
+        doc.catalog.delete(PDFName.of("Metadata"));
       } catch {
         // Ignore metadata clearance error
       }
     }
   };
 
-  if (targetBytes && targetBytes > 0 && targetBytes < originalSize) {
+  const hasReductionTarget =
+    targetBytes !== null &&
+    targetBytes > 0 &&
+    (targetMode !== "maximum" ? targetBytes < originalSize : targetBytes < originalSize * 0.99);
+
+  if (hasReductionTarget && targetBytes) {
     // Adaptive multi-stage search to hit target size
     const qualityStages = [
-      { quality: 0.85, maxDim: 2000 },
-      { quality: 0.70, maxDim: 1500 },
-      { quality: 0.55, maxDim: 1100 },
-      { quality: 0.40, maxDim: 800 },
-      { quality: 0.25, maxDim: 500 },
+      { quality: 0.85, maxDim: 2000, scaleMultiplier: 1.0 },
+      { quality: 0.70, maxDim: 1500, scaleMultiplier: 0.9 },
+      { quality: 0.55, maxDim: 1100, scaleMultiplier: 0.75 },
+      { quality: 0.40, maxDim: 800, scaleMultiplier: 0.6 },
+      { quality: 0.25, maxDim: 500, scaleMultiplier: 0.5 },
+      { quality: 0.15, maxDim: 350, scaleMultiplier: 0.4 },
     ];
 
     let bestBytes: Uint8Array | null = null;
@@ -507,7 +598,7 @@ export async function processPdfInBrowser(
 
         let imgCount = 0;
         if (options.pdf_optimize_images !== false) {
-          imgCount = await compressEmbeddedPdfImages(iterDoc, stage.quality, stage.maxDim);
+          imgCount = await compressEmbeddedPdfImages(iterDoc, stage.quality, stage.maxDim, stage.scaleMultiplier);
         }
 
         const candidateBytes = await savePdfOptimized(iterDoc);

@@ -343,7 +343,13 @@ class PDFProcessor(BaseProcessor):
                 )
 
             else:
-                if target_bytes is not None:
+                norm_mode = (options.target_mode or "maximum").lower()
+                has_reduction_target = (
+                    target_bytes is not None
+                    and target_bytes > 0
+                    and (norm_mode != "maximum" or target_bytes < original_size * 0.99)
+                )
+                if has_reduction_target:
                     output_size, images_optimized, target_reached, reason = self._adaptive_target_search(
                         input_path=input_path,
                         output_path=output_path,
